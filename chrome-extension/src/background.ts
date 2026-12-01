@@ -1000,7 +1000,7 @@ const AUTOMATION_WINDOW_URL = 'data:text/html,<html></html>';
 const FOCUS_DISABLED_ERROR =
   'TT Bridge never raises, restores, or activates Chrome windows. Bring Chrome forward yourself; the agent works in the background.';
 const INCOGNITO_ACCESS_ERROR =
-  'TT-brower-bridge needs Chrome "Allow in Incognito" enabled before it can create its dedicated incognito automation window. Open chrome://extensions, open TT-brower-bridge details, and enable "Allow in Incognito".';
+  'TT Bridge needs Chrome "Allow in Incognito" enabled before it can create its dedicated incognito automation window. Open chrome://extensions, open TT Bridge details, and enable "Allow in Incognito".';
 
 function getWorkspaceKey(workspace?: string): string {
   return workspace?.trim() || 'default';
