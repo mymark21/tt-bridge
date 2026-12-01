@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import http from 'node:http';
-import { execFile } from 'node:child_process';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,10 +20,9 @@ const MAX_BODY_BYTES = Number(process.env.AGENT_BROWSER_BRIDGE_MAX_BODY_BYTES ||
 // cap is deliberately larger than the HTTP body cap.
 const MAX_WS_PAYLOAD = Number(process.env.AGENT_BROWSER_BRIDGE_MAX_WS_PAYLOAD || String(100 * 1024 * 1024));
 const MAX_PENDING = Number(process.env.AGENT_BROWSER_BRIDGE_MAX_PENDING || '256');
-/** Hard cap for the macOS `osascript` Chrome activation issued on `/window` focus. */
-const ACTIVATE_TIMEOUT_MS = Number(process.env.AGENT_BROWSER_BRIDGE_ACTIVATE_TIMEOUT_MS || '2000');
-/** Raising the whole Chrome app is the only way to steal focus on macOS (AppleEvents). */
-const CHROME_ACTIVATE_SCRIPT = 'tell application "Google Chrome" to activate';
+/** Shared refusal for every legacy focus/restore request. */
+const FOCUS_DISABLED_ERROR =
+  'TT Bridge never raises, restores, or activates Chrome windows. Bring Chrome forward yourself; the agent works in the background.';
 
 const startedAt = Date.now();
 let activePort = START_PORT;
@@ -304,6 +302,22 @@ async function handleCommandRequest(req, res) {
     return;
   }
 
+  // Focus raising and window restoring are refused before the command reaches
+  // any extension, so an old CLI or a hand-written request cannot reintroduce
+  // the behavior.
+  if (command.focusWindow === true || command.windowOp === 'focus') {
+    sendJson(res, 400, { ok: false, code: 'FOCUS_DISABLED', error: FOCUS_DISABLED_ERROR });
+    return;
+  }
+  if (command.restoreWindow === true) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'FOCUS_DISABLED',
+      error: 'TT Bridge never restores or raises Chrome windows. Ask the human to restore the minimized window, then retry.',
+    });
+    return;
+  }
+
   const id = typeof command.id === 'string' && command.id ? command.id : randomUUID();
   const outbound = { ...command, id };
 
@@ -555,53 +569,6 @@ function closeSocketQuietly(ws, code, reason) {
   }
 }
 
-/**
- * Raise Google Chrome itself, macOS only.
- *
- * `chrome.windows.update({focused:true})` cannot bring a background app forward —
- * AppKit only reorders Chrome's own windows. The daemon is a native process, so it
- * does what the extension cannot: an AppleEvent `activate`. Never throws or rejects
- * (the window switch already succeeded); returns whether osascript exited cleanly.
- */
-function activateChromeApplication() {
-  if (process.platform !== 'darwin') {
-    return Promise.resolve(false);
-  }
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (activated) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      resolve(activated);
-    };
-
-    try {
-      // execFile, not exec: no shell, no quoting, no injection surface.
-      const child = execFile(
-        'osascript',
-        ['-e', CHROME_ACTIVATE_SCRIPT],
-        { timeout: ACTIVATE_TIMEOUT_MS, windowsHide: true },
-        (error) => {
-          if (error) {
-            log('Chrome activation skipped:', error instanceof Error ? error.message : String(error));
-          }
-          finish(!error);
-        },
-      );
-      child.on('error', (error) => {
-        log('Chrome activation failed:', error instanceof Error ? error.message : String(error));
-        finish(false);
-      });
-    } catch (error) {
-      log('Chrome activation failed:', error instanceof Error ? error.message : String(error));
-      finish(false);
-    }
-  });
-}
-
 function updateInstanceTopology(ws, message) {
   const entry = instancesBySocket.get(ws);
   if (!entry) {
@@ -818,6 +785,11 @@ async function handleWindowRequest(req, res) {
     return;
   }
 
+  if (body && typeof body === 'object' && body.focus === true) {
+    sendJson(res, 400, { ok: false, code: 'FOCUS_DISABLED', error: FOCUS_DISABLED_ERROR });
+    return;
+  }
+
   const snapshot = buildWindowsSnapshotRows();
   const allRows = snapshot.windows;
 
@@ -903,7 +875,6 @@ async function handleWindowRequest(req, res) {
 
   const entry = chosenRow._entry;
   const windowId = chosenRow.windowId;
-  const focus = body.focus === true;
 
   const currentTarget = targets.getCurrentTargetEntry();
   const pinCheck = targets.checkPinHeld({
@@ -926,7 +897,6 @@ async function handleWindowRequest(req, res) {
       action: 'windows',
       windowOp: 'use',
       windowId,
-      focusWindow: focus,
     });
   } catch (error) {
     sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -947,15 +917,10 @@ async function handleWindowRequest(req, res) {
   );
   const cleanTargetRow = updatedRow ? (({ _entry, ...rest }) => rest)(updatedRow) : null;
 
-  // Chromium cannot raise a background app on macOS; the native daemon does it
-  // after the extension has acknowledged the in-Chrome window switch.
-  const osActivated = focus ? await activateChromeApplication() : false;
-
   sendJson(res, 200, {
     ok: true,
     message: `Target switched to window ${windowId} on instance "${entry.label || entry.key}"`,
     target: cleanTargetRow,
-    ...(focus ? { osActivated } : {}),
   });
 }
 

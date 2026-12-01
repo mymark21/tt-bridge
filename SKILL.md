@@ -10,6 +10,13 @@ description: 优先浏览器接管工具。通过 tt-bridge 直接接管人类�
 > **使用 tt-bridge 的根本目的就是复用人类已经登录的会话（GitHub、Google、各类 SaaS 平台后台等）。**
 > 严禁使用 `--workspace` 打开独立的无痕隔离窗口，必须默认直接接管人类当前活动的标签页（`workspace = human`），充分利用真实浏览器的已有 Cookie 与登录态！
 
+## 核心铁律：任何情况下都不和人类抢焦点
+> [!IMPORTANT]
+> **TT Bridge 永远不会把 Chrome 窗口、标签页或系统焦点切到人类面前。**
+> `window focus`、`window use --focus`、`screenshot --restore` 已移除，调用会得到 `FOCUS_DISABLED` 错误；不要改用 `osascript`、AppleScript 或其他方式绕过。
+> 人类模式的 `tab new` 一律后台打开（即使旧脚本传 `background:false`）；`--workspace` 窗口以最小化状态创建，标签页选择只改目标、不激活。
+> 目标窗口最小化时截图报错是**预期行为**：恢复窗口必然抢焦点。让人类手动恢复窗口后再截，不要尝试绕过。
+
 ## 触发条件
 - 任何需要用户登录态、已有凭证或已有会话的网页操作场景（**绝对优先于其他浏览器自动化方案**）
 - 用户说"操控浏览器"、"接管浏览器"、"自动化当前页面"、"用 TT Bridge"
@@ -86,14 +93,12 @@ v1.4.0 引入了跨 Profile / 跨窗口的全局感知、精准切换与热更�
 
 3. **目标窗口切换（Window Shift）**：
    ```bash
-   tt-bridge window use 0                      # 按全局索引即时切换（可跨 Profile），默认不抢焦点
+   tt-bridge window use 0                      # 按全局索引即时切换（可跨 Profile），永远静默
    tt-bridge window use chrome-d31e:1539990026 # 按 "实例:windowId" 切换
-   tt-bridge window use 1 --focus              # 切换并置顶目标窗口
-   tt-bridge window focus 1                    # 等价于 use --focus
    ```
    - **核心语义与边界**：
-     - `window use` 默认**不抢焦点**，在后台完成接管目标重定向，避免打扰用户当前前台操作。
-     - 只有 `focus` 命令或 `--focus` 标志才会请求置顶；v1.4.1 起 macOS 上由 daemon 调系统级 activate 真正把 Chrome 拉到最前，JSON 响应含 `osActivated` 字段。
+     - `window use` **永远不抢焦点**，只重定向 agent 的目标；不存在置顶开关。
+     - `window focus` / `window use --focus` 已移除，调用会直接报 `FOCUS_DISABLED`；不要尝试用 AppleScript 等方式绕过。
      - 索引越界会明确报错并给出合法范围提示（如 `Window index 99 out of range (valid range: 0..2)`）。
 
 4. **扩展热重载（Hot Reload）**：
@@ -110,12 +115,12 @@ v1.4.0 引入了跨 Profile / 跨窗口的全局感知、精准切换与热更�
 
 1. **重连自愈（P0）**：daemon 重启后扩展自动恢复连接，无需人工点开插件（SW 冷启动后顶层 alarm/手势监听先初始化再判断连接状态）。
 2. **保活心跳**：连接期间每 0.5 分钟（Chrome 强制最小 30 秒）ping/pong，浏览器静置也不会被 MV3 的 30 秒空闲回收踢下线（实测静置 60s 仍在线）。
-3. **macOS 真置顶**：`tt-bridge window focus` / `window use --focus` 由 daemon 调系统级 activate 真正把 Chrome 拉到最前，JSON 响应含 `osActivated` 字段。
+3. **焦点纪律（后续版本收紧）**：v1.4.1 曾用 `osascript` 实现 `window focus` 真置顶；该能力已移除。现在任何命令都不会激活 Chrome，`window focus` / `--focus` 会被明确拒绝。
 4. **实例身份**：扩展上报稳定 `profileId`，两个 Profile 即使实例名相同也不会互相踢下线；同名时内部 key 自动去重。daemon 依靠这个 `profileId` 把实例与 Profile 对上，弹窗的 Profile 字段因此可以显示 daemon 解析出的 Profile 别名（默认名跳过），也可以接受用户输入的别名 override。
 
 ### v1.4.2 加固
 
-1. **最小化窗口截图拦截**：目标窗口最小化时 `screenshot` 直接报错（避免 30s 卡死/黑屏），提示加 `--restore`；`tt-bridge screenshot --restore`（仅 human 模式）先把窗口恢复为 normal 再截图。
+1. **最小化窗口截图拦截**：目标窗口最小化时 `screenshot` 直接报错（避免 30s 卡死/黑屏）。工具**不会**恢复窗口——恢复必然把它带到前台；请人类手动恢复后再截，`--restore` 已移除。
 2. **tab new --mute**：新建 tab 后静音（human 与 workspace 模式均可用），JSON 输出含 `muted` 字段；默认不静音，保持向后兼容。
 3. **cookies 默认脱敏**：`tt-bridge cookies [--domain <d>] [--url <u>]` 默认把 value 掩码为前 6 字符 + `***`（空值保持空，≤6 字符只显示 `***`），JSON 输出每项带 `masked` 字段；只有 `--show-values` 才打印明文（明文是真实会话凭据，严禁贴进日志或模型上下文）。
 
@@ -136,7 +141,7 @@ Chrome 没有任何 favicon API（`chrome.tabs` 无 `setFavicon`，CDP 也没有
 
 - 人类可以自由切换 tab / 窗口，agent 的操作不受影响（后台 tab 可正常 eval / 截图 / 注入输入）
 - 钉住后相关命令不会激活页面、不抢焦点（human 模式下的 `tab select` 只改目标、不激活）
-- **静默开新页**：用 `tt-bridge tab new <url>`——human 模式下会在**后台**新开标签页（`active:false`），你的可见页面完全不动。不要用键盘/鼠标去激活 `target="_blank"` 链接（浏览器标准行为会把新页在前台打开，抢走视线）
+- **静默开新页**：用 `tt-bridge tab new <url>`——human 模式下**始终**在后台新开标签页（`active:false`），即使旧脚本传 `background:false` 也不会激活；你的可见页面完全不动。不要用键盘/鼠标去激活 `target="_blank"` 链接（浏览器标准行为会把新页在前台打开，抢走视线）
 - **后台作业的边界**：隐藏标签页有浏览器节流（定时器降频、动画暂停），但 DOM 读取、可信输入注入、截图不受影响；个别站点会检查 `document.hasFocus()`（后台时为 false），行为可能与前台略异。若某站点必须前台运行：**由人类手动点开该 tab**——工具本身不会自动把页面切到前台。注意：后台窗口 `requestAnimationFrame` 为 0，依赖 rAF 的无限滚动（小红书/微博/Twitter 类瀑布流）后台不会加载更多内容——需人类把窗口切到前台，或改用直接 DOM 派发/接口方式，别误判为页面崩溃
 - 任务结束后用 `tt-bridge tab unpin` 释放；被钉 tab 关闭时 pin 自动失效并**明确报错**（不会静默换目标）
 
@@ -279,10 +284,9 @@ tt-bridge eval "document.body.innerText.substring(0, 3000)"
 ```bash
 tt-bridge screenshot /tmp/page.png
 tt-bridge screenshot /tmp/page.png --full-page
-tt-bridge screenshot /tmp/page.png --restore   # 目标窗口最小化时，先恢复为 normal 再截图（仅 human 模式）
 ```
 
-窗口最小化时 `screenshot` 会直接报错（macOS 已卸载硬件渲染表面，硬等会 30s 卡死或黑屏）——按提示加 `--restore` 即可。
+窗口最小化时 `screenshot` 会直接报错（macOS 已卸载硬件渲染表面，硬等会 30s 卡死或黑屏）。工具**不会**恢复窗口：恢复必然把它带到前台。请人类手动恢复窗口后再重试；`--restore` 已移除。
 
 ### 导航
 
@@ -316,8 +320,7 @@ human 模式下会列出真实浏览器所有窗口的可用 tabs（含 `tabId` 
 
 ```bash
 tt-bridge window list                       # 查看所有窗口（IDX / 实例 / Profile / 标签数 / 活动页）
-tt-bridge window use <index>                # 切换接管窗口（默认不抢焦点）
-tt-bridge window focus <index>              # 切换并置顶窗口
+tt-bridge window use <index>                # 静默切换接管窗口（永远不抢焦点）
 tt-bridge window status                     # 查看当前接管窗口详情
 tt-bridge profile list                      # 查看所有 Chrome Profile 及连接状态
 tt-bridge reload --all                      # 热重载所有扩展实例
@@ -451,7 +454,7 @@ pin 存在 `chrome.storage.session`：MV3 Service Worker 休眠不丢，但**扩
 ## 注意事项
 
 - 默认 workspace 为 `human`，即操作人类当前 focused 窗口的 active tab；**一旦执行过 `tab pin`，则优先操作被钉住的 tab**；无需加 `--human`
-- `window use` 默认不抢焦点、静默切换；需将窗口置顶请使用 `window focus` 或 `--focus`（macOS 后台无手势时系统可能降级为 Dock 弹跳）
+- `window use` 永远静默，不抢焦点；`window focus` / `--focus` 已移除，调用会报 `FOCUS_DISABLED`
 - `window use` 索引越界会明确报错并给出合法范围；`reload` 支持 `--all` 或 `--instance <label>`
 - `--tab <id>` 是一次性目标（不改 pin）；`tab pin` 才是粘性的
 - `--force` 只用于「明确要放弃原目标」：跨 Profile 切换时若原目标仍持有 pin，`instance use` / `window use` 会返回 `PIN_HELD`，加 `--force` 才放行。**不要用它绕过 409 的提示**——那正是防止目标漂到别的 Profile 的护栏

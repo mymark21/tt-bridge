@@ -989,6 +989,7 @@ async function getPopupState(): Promise<PopupBridgeState> {
 
 type AutomationSession = {
   windowId: number;
+  selectedTabId: number | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   idleDeadlineAt: number;
 };
@@ -996,11 +997,21 @@ type AutomationSession = {
 const automationSessions = new Map<string, AutomationSession>();
 const WINDOW_IDLE_TIMEOUT = 120000;
 const AUTOMATION_WINDOW_URL = 'data:text/html,<html></html>';
+const FOCUS_DISABLED_ERROR =
+  'TT Bridge never raises, restores, or activates Chrome windows. Bring Chrome forward yourself; the agent works in the background.';
 const INCOGNITO_ACCESS_ERROR =
   'TT-brower-bridge needs Chrome "Allow in Incognito" enabled before it can create its dedicated incognito automation window. Open chrome://extensions, open TT-brower-bridge details, and enable "Allow in Incognito".';
 
 function getWorkspaceKey(workspace?: string): string {
   return workspace?.trim() || 'default';
+}
+
+/** Drop the automation selection when the selected tab is gone. */
+function clearAutomationSelection(workspace: string, tabId: number | undefined): void {
+  const session = automationSessions.get(workspace);
+  if (session && tabId !== undefined && session.selectedTabId === tabId) {
+    session.selectedTabId = null;
+  }
 }
 
 function resetWindowIdleTimer(workspace: string): void {
@@ -1046,14 +1057,26 @@ async function getAutomationWindow(workspace: string): Promise<number> {
 
   await ensureIncognitoAccess();
 
-  const win = await chrome.windows.create({
-    url: AUTOMATION_WINDOW_URL,
-    focused: false,
-    width: 1280,
-    height: 900,
-    type: 'normal',
-    incognito: true,
-  });
+  // A visible window is a focus-steal waiting to happen: macOS intermittently
+  // ignores `focused:false` and raises the new Chrome window above whatever the
+  // human is using. A window created minimized is never shown, so it cannot
+  // take focus. `state` cannot be combined with width/height, so the explicit
+  // size is gone; Chrome restores to its own default if the human opens it.
+  let win: chrome.windows.Window;
+  try {
+    win = await chrome.windows.create({
+      url: AUTOMATION_WINDOW_URL,
+      focused: false,
+      state: 'minimized',
+      type: 'normal',
+      incognito: true,
+    });
+  } catch (error) {
+    throw new Error(
+      `Could not create the automation window minimized (${error instanceof Error ? error.message : String(error)}). `
+      + 'Refusing to create a visible window that could steal focus; use the human workspace instead.',
+    );
+  }
   if (!win.id) {
     throw new Error('Failed to create incognito automation window');
   }
@@ -1065,8 +1088,33 @@ async function getAutomationWindow(workspace: string): Promise<number> {
     }
     throw new Error(INCOGNITO_ACCESS_ERROR);
   }
+  if (win.state !== 'minimized') {
+    // Fail closed: never leave a visible automation window behind.
+    try {
+      await chrome.windows.update(win.id, { state: 'minimized' });
+      const check = await chrome.windows.get(win.id);
+      if (check.state !== 'minimized') {
+        throw new Error('window did not minimize');
+      }
+    } catch {
+      try {
+        await chrome.windows.remove(win.id);
+      } catch {
+        // Window already gone.
+      }
+      throw new Error(FOCUS_DISABLED_ERROR);
+    }
+  }
+  let selectedTabId: number | null = null;
+  try {
+    const tabs = await chrome.tabs.query({ windowId: win.id });
+    selectedTabId = tabs.find((tab) => tab.id !== undefined)?.id ?? null;
+  } catch {
+    // The window exists; the next command resolves its first tab.
+  }
   const session: AutomationSession = {
     windowId: win.id,
+    selectedTabId,
     idleTimer: null,
     idleDeadlineAt: Date.now() + WINDOW_IDLE_TIMEOUT,
   };
@@ -1489,12 +1537,20 @@ async function resolveTabIdTarget(tabId: number | undefined, workspace: string):
 
   const windowId = await getAutomationWindow(workspace);
   const tabs = await chrome.tabs.query({ windowId });
+  const session = automationSessions.get(workspace);
+  if (session?.selectedTabId !== null && session?.selectedTabId !== undefined) {
+    const selected = tabs.find((tab) => tab.id === session.selectedTabId);
+    if (selected && isDebuggableUrl(selected.url)) return session.selectedTabId;
+    // The selected tab was closed or navigated somewhere undebuggable.
+    session.selectedTabId = null;
+  }
   const debuggableTab = tabs.find((tab) => tab.id && isDebuggableUrl(tab.url));
   if (debuggableTab?.id) return debuggableTab.id;
 
   const reuseTab = tabs.find((tab) => tab.id);
   if (reuseTab?.id) {
     await chrome.tabs.update(reuseTab.id, { url: AUTOMATION_WINDOW_URL });
+    if (session) session.selectedTabId = reuseTab.id;
     await new Promise((resolve) => setTimeout(resolve, 300));
     try {
       const updated = await chrome.tabs.get(reuseTab.id);
@@ -1505,8 +1561,9 @@ async function resolveTabIdTarget(tabId: number | undefined, workspace: string):
     }
   }
 
-  const newTab = await chrome.tabs.create({ windowId, url: AUTOMATION_WINDOW_URL, active: true });
+  const newTab = await chrome.tabs.create({ windowId, url: AUTOMATION_WINDOW_URL, active: false });
   if (!newTab.id) throw new Error('Failed to create tab in automation window');
+  if (session) session.selectedTabId = newTab.id;
   return newTab.id;
 }
 
@@ -1641,15 +1698,21 @@ async function handleTabs(cmd: Command, workspace: string): Promise<Result> {
     }
     case 'new': {
       if (workspace === 'human') {
-        // Human workspace: open the page in a BACKGROUND tab so the agent
-        // never visibly switches the human's view. Pass background:false to
-        // force a foreground tab (rarely wanted).
-        const active = cmd.background === false;
+        // Human workspace: a new tab is always created in the background. Even
+        // an explicit `background:false` is ignored, because activating a tab
+        // would replace whatever the human is currently looking at.
+        const focusIgnored = cmd.background === false;
         const tab = await chrome.tabs.create({
           url: cmd.url ?? 'about:blank',
-          active,
+          active: false,
         });
-        const data: Record<string, unknown> = { tabId: tab.id, url: tab.url, background: !active, active };
+        const data: Record<string, unknown> = {
+          tabId: tab.id,
+          url: tab.url,
+          background: true,
+          active: false,
+        };
+        if (focusIgnored) data.focusIgnored = true;
         if (cmd.mute) {
           await chrome.tabs.update(tab.id!, { muted: true });
           data.muted = true;
@@ -1657,8 +1720,10 @@ async function handleTabs(cmd: Command, workspace: string): Promise<Result> {
         return { id: cmd.id, ok: true, data };
       }
       const windowId = await getAutomationWindow(workspace);
-      const tab = await chrome.tabs.create({ windowId, url: cmd.url ?? AUTOMATION_WINDOW_URL, active: true });
-      const data: Record<string, unknown> = { tabId: tab.id, url: tab.url };
+      const tab = await chrome.tabs.create({ windowId, url: cmd.url ?? AUTOMATION_WINDOW_URL, active: false });
+      const session = automationSessions.get(workspace);
+      if (session && tab.id !== undefined) session.selectedTabId = tab.id;
+      const data: Record<string, unknown> = { tabId: tab.id, url: tab.url, active: false };
       if (cmd.mute) {
         await chrome.tabs.update(tab.id!, { muted: true });
         data.muted = true;
@@ -1721,6 +1786,7 @@ async function handleTabs(cmd: Command, workspace: string): Promise<Result> {
         await chrome.tabs.remove(target.id);
         executor.detach(target.id);
         forgetShield(target.id);
+        clearAutomationSelection(workspace, target.id);
         if ((await getPinnedTabId()) === target.id) {
           await setPinnedTabId(null);
         }
@@ -1730,6 +1796,7 @@ async function handleTabs(cmd: Command, workspace: string): Promise<Result> {
       await chrome.tabs.remove(tabId);
       executor.detach(tabId);
       forgetShield(tabId);
+      clearAutomationSelection(workspace, tabId);
       if ((await getPinnedTabId()) === tabId) {
         await setPinnedTabId(null);
       }
@@ -1761,14 +1828,16 @@ async function handleTabs(cmd: Command, workspace: string): Promise<Result> {
         };
       }
       if (cmd.tabId !== undefined) {
-        await chrome.tabs.update(cmd.tabId, { active: true });
-        return { id: cmd.id, ok: true, data: { selected: cmd.tabId } };
+        const session = automationSessions.get(workspace);
+        if (session) session.selectedTabId = cmd.tabId;
+        return { id: cmd.id, ok: true, data: { selected: cmd.tabId, activated: false } };
       }
       const tabs = await listAutomationWebTabs(workspace);
       const target = tabs[cmd.index!];
       if (!target?.id) return { id: cmd.id, ok: false, error: `Tab index ${cmd.index} not found` };
-      await chrome.tabs.update(target.id, { active: true });
-      return { id: cmd.id, ok: true, data: { selected: target.id } };
+      const session = automationSessions.get(workspace);
+      if (session) session.selectedTabId = target.id;
+      return { id: cmd.id, ok: true, data: { selected: target.id, activated: false } };
     }
     default:
       return { id: cmd.id, ok: false, error: `Unknown tabs op: ${cmd.op}` };
@@ -1800,18 +1869,17 @@ async function handleScreenshot(cmd: Command, workspace: string): Promise<Result
     if (win.state === 'minimized' && typeof win.id === 'number') {
       // macOS unloads the hardware rendering surface of minimized windows, so
       // Page.captureScreenshot either hangs ~30s or returns a black frame.
-      if (workspace === 'human' && cmd.restoreWindow) {
-        await chrome.windows.update(win.id, { state: 'normal' });
-      } else {
-        const hint = workspace === 'human'
-          ? ' Re-run with --restore to bring the window back to normal first.'
-          : ' Restore the window (or use a non-minimized workspace window) before capturing.';
-        return {
-          id: cmd.id,
-          ok: false,
-          error: `Window ${win.id} is minimized; screenshots hang or capture a black frame.${hint}`,
-        };
-      }
+      // Restoring the window would raise it above the human's work, so the
+      // agent stops here and asks the human to restore it instead.
+      const context = workspace === 'human'
+        ? 'The window is minimized.'
+        : 'Automation windows are created minimized so they never steal focus.';
+      const legacy = cmd.restoreWindow === true ? ' --restore is disabled.' : '';
+      return {
+        id: cmd.id,
+        ok: false,
+        error: `Window ${win.id} is minimized; screenshots hang or capture a black frame. ${context} TT Bridge never restores or raises Chrome windows; ask the human to restore it, then retry.${legacy}`,
+      };
     }
     const data = await executor.screenshot(tabId, {
       format: cmd.format,
@@ -2054,30 +2122,20 @@ async function handleWindows(cmd: Command): Promise<Result> {
       if (cmd.windowId === undefined) {
         return { id: cmd.id, ok: false, error: 'Missing windowId' };
       }
+      if (cmd.focusWindow === true) {
+        return { id: cmd.id, ok: false, error: FOCUS_DISABLED_ERROR };
+      }
       const windowId = cmd.windowId;
 
-      let window = await findWindowSnapshot(windowId);
+      const window = await findWindowSnapshot(windowId);
       if (!window) {
         await clearSelectionIfMatches(windowId);
         return windowNotFound(cmd, windowId);
       }
 
-      // Selecting a window never focuses it; `focusWindow` is the explicit ask.
-      let focused = false;
-      if (cmd.focusWindow === true) {
-        try {
-          await chrome.windows.update(windowId, { focused: true });
-          focused = true;
-        } catch {
-          await clearSelectionIfMatches(windowId);
-          return windowNotFound(cmd, windowId);
-        }
-      }
-
+      // Selecting a window only retargets the agent; it never raises or
+      // activates anything.
       await setSelectedWindowId(windowId);
-      if (focused) {
-        window = (await findWindowSnapshot(windowId)) ?? window;
-      }
 
       const socket = ws;
       if (socket && socket.readyState === WebSocket.OPEN) {
@@ -2085,21 +2143,12 @@ async function handleWindows(cmd: Command): Promise<Result> {
         void sendHello(socket);
       }
 
-      return { id: cmd.id, ok: true, data: { selectedWindowId: windowId, focused, window } };
+      return { id: cmd.id, ok: true, data: { selectedWindowId: windowId, focused: false, window } };
     }
 
     case 'focus': {
-      if (cmd.windowId === undefined) {
-        return { id: cmd.id, ok: false, error: 'Missing windowId' };
-      }
-      const windowId = cmd.windowId;
-      try {
-        await chrome.windows.update(windowId, { focused: true });
-      } catch {
-        await clearSelectionIfMatches(windowId);
-        return windowNotFound(cmd, windowId);
-      }
-      return { id: cmd.id, ok: true, data: { windowId, focused: true } };
+      // Retained only to reject legacy requests with a clear message.
+      return { id: cmd.id, ok: false, error: FOCUS_DISABLED_ERROR };
     }
 
     default:
@@ -2166,6 +2215,7 @@ export const __test__ = {
     setBridgeStatus(nextState, nextStatusText);
   },
   getAutomationWindowId: (workspace: string = 'default') => automationSessions.get(workspace)?.windowId ?? null,
+  getAutomationSelectedTabId: (workspace: string = 'default') => automationSessions.get(workspace)?.selectedTabId ?? null,
   setAutomationWindowId: (workspace: string, windowId: number | null) => {
     if (windowId === null) {
       const session = automationSessions.get(workspace);
@@ -2175,6 +2225,7 @@ export const __test__ = {
     }
     automationSessions.set(workspace, {
       windowId,
+      selectedTabId: null,
       idleTimer: null,
       idleDeadlineAt: Date.now() + WINDOW_IDLE_TIMEOUT,
     });

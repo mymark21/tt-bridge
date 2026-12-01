@@ -146,6 +146,37 @@ try {
   assert.notEqual(authedCommand.status, 401, 'valid token clears the auth gate');
   assert.equal(authedCommand.status, 503, 'no extension connected -> 503, not an auth error');
 
+  // ── focus / restore are refused before any extension dispatch ─────
+  const authedHeaders = { Authorization: `Bearer ${token}` };
+  const focusWindow = await rawRequest(port, {
+    method: 'POST',
+    path: '/window',
+    headers: authedHeaders,
+    body: JSON.stringify({ target: 0, focus: true }),
+  });
+  assert.equal(focusWindow.status, 400, '/window focus is rejected');
+  assert.equal(focusWindow.payload.code, 'FOCUS_DISABLED');
+  assert.match(focusWindow.payload.error, /never raises/);
+
+  const focusCommand = await rawRequest(port, {
+    method: 'POST',
+    path: '/command',
+    headers: authedHeaders,
+    body: JSON.stringify({ action: 'windows', windowOp: 'focus', windowId: 1 }),
+  });
+  assert.equal(focusCommand.status, 400, 'windowOp focus is rejected');
+  assert.equal(focusCommand.payload.code, 'FOCUS_DISABLED');
+
+  const restoreCommand = await rawRequest(port, {
+    method: 'POST',
+    path: '/command',
+    headers: authedHeaders,
+    body: JSON.stringify({ action: 'screenshot', restoreWindow: true }),
+  });
+  assert.equal(restoreCommand.status, 400, 'restoreWindow is rejected');
+  assert.equal(restoreCommand.payload.code, 'FOCUS_DISABLED');
+  assert.match(restoreCommand.payload.error, /never restores/);
+
   // ── DNS-rebinding / CSRF ──────────────────────────────────────────
   const evilHost = await rawRequest(port, { path: '/status', headers: { Host: 'evil.example' } });
   assert.equal(evilHost.status, 403, 'non-loopback Host is rejected');

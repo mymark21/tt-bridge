@@ -128,10 +128,10 @@ If the local service isn't running after a reboot, the popup shows **等待服�
 | --- | --- |
 | **Real browser takeover** | `human` mode by default: operate the Chrome window in front of you, reusing its logins, cookies, extensions, and page state. |
 | **Sticky targeting** | Three layers — `instance`, `window`, `tab pin`. If the target goes offline, TT Bridge keeps a tombstone and returns an explicit error instead of silently drifting to another profile. |
-| **Multi-profile / multi-window** | List windows across profiles, switch in seconds, raise on demand; hot-reload the extension without visiting `chrome://extensions` in every profile. |
+| **Multi-profile / multi-window** | List windows across profiles and switch silently; hot-reload the extension without visiting `chrome://extensions` in every profile. |
 | **Native keyboard input** | `focus` / `type` / `key` send trusted CDP input events, so text goes into Slate, ProseMirror, Medium, Notion, and other rich editors like a real person typed it. |
 | **Viewport emulation** | Eight phone/tablet presets, plus custom width, height, DPR, touch, and User-Agent. Screenshots can apply a device preset for one capture. |
-| **Screenshots** | Full page, a specific viewport, or mobile. If the target window is minimized, `--restore` brings it back before capturing. |
+| **Screenshots** | Full page, a specific viewport, or mobile. A minimized window fails immediately: restoring it would steal focus, so the human restores it manually and retries. |
 | **Cookie inspection** | `cookies` masks values by default; only `--show-values` prints them in the clear. |
 | **Site experience library** | Save a site's steps, gotchas, and scripts locally; TT Bridge surfaces them on the next visit. |
 | **Secure by default** | Loopback-only binding, bearer token, Host/Origin checks, redacted logs, redacted `/status`. |
@@ -174,6 +174,18 @@ Ports start at `19826` and walk forward to `19835` if a port is taken. Every rou
 - TT Bridge itself uploads nothing. Whether page content reaches a model depends on the AI tool you use.
 
 Known limitation: the extension's `/ext` WebSocket is not mutually authenticated. Don't expose the daemon port, don't tunnel it, and don't run it on a shared host. The full threat model and reporting process are in [SECURITY.md](SECURITY.md).
+
+## Focus policy
+
+The first product constraint of TT Bridge: **it never steals focus from the human, under any circumstances.**
+
+- It never calls `chrome.windows.update({focused:true})`, never restores a minimized window, and never activates Chrome through AppleScript.
+- A new human-mode tab always opens in the background. Even if an older script sends `background:false`, the tab still opens behind the current one and the response carries `focusIgnored: true`.
+- Isolated workspace windows are created **minimized**. Selecting a tab only retargets the agent; it never activates the page.
+- A screenshot of a minimized window fails immediately: macOS has unloaded the rendering surface, and restoring the window would necessarily bring it to the front. The human must restore it manually and retry.
+- `window focus`, `window use --focus`, and `screenshot --restore` are removed; old scripts receive an explicit `FOCUS_DISABLED` error.
+
+The trade-off: an isolated workspace cannot take screenshots while its window stays minimized. That is deliberate — focus safety outranks convenience. The default `human` mode is unaffected.
 
 ## How it compares
 
@@ -253,7 +265,7 @@ Work step by step and report progress after each step.
 - Don't treat a separate incognito automation window as a successful human-browser install.
 - During install verification, first ask the user to switch to the Chrome window they want taken over.
 - The smoke test should open a new tab in that ordinary Chrome window, not a separate incognito automation window.
-- Only enter an isolated automation workspace when the user explicitly passes `--workspace <name>`; non-human workspaces may keep creating dedicated incognito windows.
+- Only enter an isolated automation workspace when the user explicitly passes `--workspace <name>`; non-human workspaces keep using dedicated incognito windows, but create them minimized so they cannot steal focus. A workspace that stays minimized cannot take screenshots.
 - `--human` is only a compatibility alias; human is already the default.
 
 **Download path rules:**
@@ -447,13 +459,12 @@ tt-bridge emulate reset                           # restore the desktop viewport
 tt-bridge screenshot /tmp/page.png --full-page
 tt-bridge screenshot /tmp/mobile.png --device iphone14
 tt-bridge screenshot /tmp/wide.png --viewport 1280x720
-tt-bridge screenshot /tmp/page.png --restore      # restore a minimized window before capture (human mode only)
+# A minimized window fails immediately; restoring it would steal focus, so restore it manually first
 
 # Multi-window and multi-profile (introduced in v1.4.0)
 tt-bridge window list                             # all windows across profiles (IDX / instance / profile / tabs / active page)
-tt-bridge window use 0                            # switch target window (does not steal focus by default)
-tt-bridge window use 1 --focus                    # switch and raise the target window
-tt-bridge window focus 1                          # same as use --focus
+tt-bridge window use 0                            # switch target window silently (never steals focus)
+tt-bridge window use chrome-d31e:1539990026       # switch by "instance:windowId" silently
 tt-bridge window status                           # details of the current target window
 tt-bridge profile list                            # all Chrome profiles on this machine and their connection state
 tt-bridge reload --all                            # hot-reload the extension in every connected profile
