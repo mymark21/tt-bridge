@@ -128,10 +128,10 @@ tt-bridge status --json
 | --- | --- |
 | **真实浏览器接管** | 默认 `human` 模式，直接操作你当前可见的 Chrome；登录态、Cookie、扩展和页面状态全部复用。 |
 | **目标锁定** | `instance` / `window` / `tab pin` 三层粘性状态。目标离线时保留墓碑并明确报错，不静默漂移到别的 Profile。 |
-| **多 Profile / 多窗口** | 跨 Profile 列出窗口、秒级切换、按需置顶；扩展热重载不用逐个 Profile 去 `chrome://extensions` 点刷新。 |
+| **多 Profile / 多窗口** | 跨 Profile 列出窗口、秒级静默切换；扩展热重载不用逐个 Profile 去 `chrome://extensions` 点刷新。 |
 | **原生键盘输入** | `focus` / `type` / `key` 通过 CDP 发送可信输入事件，能往 Slate、ProseMirror、Medium、Notion 等富文本编辑器里真实打字。 |
 | **视口仿真** | 8 款手机 / 平板预设，也可自定义宽高、DPR、touch、User-Agent；截图可单次套用设备预设。 |
-| **截图** | 整页、指定视口、移动端；目标窗口最小化时可 `--restore` 先恢复再截。 |
+| **截图** | 整页、指定视口、移动端。目标窗口最小化时直接报错：恢复窗口必然抢焦点，请人类手动恢复后再截。 |
 | **Cookie 查看** | `cookies` 默认掩码，只有 `--show-values` 才输出明文。 |
 | **站点经验库** | 把某个站点的步骤、坑和脚本沉淀到本地，下次自动提示、可复用。 |
 | **安全默认** | 仅监听回环地址、Bearer token、Host / Origin 校验、日志脱敏、`/status` 脱敏。 |
@@ -174,6 +174,18 @@ tt-bridge instance list              # 查看已连接的 Chrome 实例
 - TT Bridge 本身不上传数据；但 AI 读取的页面内容是否会发给模型，取决于你使用的 AI 工具。
 
 已知边界：扩展的 `/ext` WebSocket 不是双向认证。不要暴露 daemon 端口、不要做隧道、不要在共享主机上运行。完整威胁模型和报告方式见 [SECURITY.md](SECURITY.md)。
+
+## 焦点策略
+
+TT Bridge 的第一条产品约束：**任何情况下都不和人类抢焦点**。
+
+- 不调用 `chrome.windows.update({focused:true})`，不恢复最小化窗口，不通过 AppleScript 激活 Chrome。
+- 人类模式下的新标签页始终在后台打开；即使旧脚本传了 `background:false`，也只会在后台打开并返回 `focusIgnored: true`。
+- 隔离 workspace 的窗口以**最小化**状态创建；标签页切换只改变 agent 的目标，不激活页面。
+- 目标窗口最小化时截图直接报错：macOS 已卸载渲染表面，恢复窗口必然把它带到前台。请人类手动恢复窗口后再截。
+- `window focus`、`window use --focus`、`screenshot --restore` 已移除；旧脚本调用会得到明确的 `FOCUS_DISABLED` 错误。
+
+代价是隔离 workspace 在窗口保持最小化时无法截图。这是刻意的取舍：焦点优先级高于便利性。日常接管（`human` 模式）不受影响。
 
 ## 和常见方案的区别
 
@@ -253,7 +265,7 @@ tt-bridge instance list              # 查看已连接的 Chrome 实例
 - 不要把单独创建的无痕自动化窗口当成 human-browser 安装成功。
 - 安装验证时，先让用户切到他希望被接管的 Chrome 窗口。
 - 烟雾测试应该在这个普通 Chrome 窗口中新建标签页，不应该打开单独的无痕自动化窗口。
-- 只有用户显式指定 `--workspace <name>` 时，才进入隔离自动化 workspace；非 human workspace 可以继续创建专用无痕窗口。
+- 只有用户显式指定 `--workspace <name>` 时，才进入隔离自动化 workspace；非 human workspace 继续使用专用无痕窗口，但窗口以最小化创建、不会抢焦点；该窗口保持最小化时无法截图。
 - `--human` 只是兼容性别名；默认已经是 human。
 
 **下载路径规则：**
@@ -447,13 +459,12 @@ tt-bridge emulate reset                           # 恢复桌面默认视口与 
 tt-bridge screenshot /tmp/page.png --full-page
 tt-bridge screenshot /tmp/mobile.png --device iphone14
 tt-bridge screenshot /tmp/wide.png --viewport 1280x720
-tt-bridge screenshot /tmp/page.png --restore      # 目标窗口最小化时先恢复 normal 再截图（仅 human 模式）
+# 目标窗口最小化时会报错；恢复窗口会抢焦点，请人类手动恢复后再截
 
 # 多窗口与多 Profile 切换（v1.4.0 引入）
 tt-bridge window list                             # 列出跨 Profile 的所有窗口（IDX / 实例 / Profile / 标签 / 活动页）
-tt-bridge window use 0                            # 切换目标窗口（默认不抢焦点）
-tt-bridge window use 1 --focus                    # 切换并请求置顶目标窗口
-tt-bridge window focus 1                          # 等价于 use --focus
+tt-bridge window use 0                            # 切换目标窗口（静默，任何情况下都不抢焦点）
+tt-bridge window use chrome-d31e:1539990026       # 按 "实例:windowId" 静默切换
 tt-bridge window status                           # 查看当前目标窗口详情
 tt-bridge profile list                            # 列出本机 Chrome 所有 Profile 及连接状态
 tt-bridge reload --all                            # 热重载所有已连接 Profile 的扩展

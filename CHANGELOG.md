@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Focus policy
+
+- extension/daemon/CLI: TT Bridge now refuses every focus-changing action.
+  `window focus`, `window use --focus`, and `screenshot --restore` are removed
+  and return `FOCUS_DISABLED` at the CLI, daemon, and extension layers. The
+  macOS `osascript` Chrome activation path is gone.
+- extension: human `tab new` always opens in the background; a legacy
+  `background:false` request is ignored and reported as `focusIgnored: true`.
+- extension: automation workspace windows are created minimized, and workspace
+  tab selection no longer calls `chrome.tabs.update({active:true})`; the
+  session tracks `selectedTabId` instead.
+- extension: screenshots of minimized windows fail with manual-restore
+  guidance. TT Bridge never restores or raises the window itself, so an
+  isolated workspace that stays minimized cannot take screenshots — a
+  deliberate trade-off in favor of focus safety.
+
 ## v1.4.5 — first public 1.4.x release (free core + security forward-port)
 
 The public line advances from `v1.0.6` to the `v1.4.x` development line. This is

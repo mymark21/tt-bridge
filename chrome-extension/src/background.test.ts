@@ -169,13 +169,21 @@ function createChromeMock() {
       getAll: vi.fn(async (options?: { populate?: boolean }) => {
         return [...windows.values()].map((win) => (options?.populate ? win : { ...win, tabs: undefined }));
       }),
-      create: vi.fn(async ({ url, focused, width, height, type, incognito }: any) => {
-        const win = { id: nextWindowId++, url, focused, width, height, type, incognito: !!incognito };
+      create: vi.fn(async ({ url, focused, state, type, incognito }: any) => {
+        const id = nextWindowId++;
+        const win = {
+          id,
+          url,
+          focused: !!focused,
+          state: state ?? 'normal',
+          type: type ?? 'normal',
+          incognito: !!incognito,
+        };
         windows.set(win.id, {
           id: win.id,
-          focused: !!focused,
-          state: 'normal',
-          type: 'normal',
+          focused: win.focused,
+          state: win.state,
+          type: win.type,
           incognito: win.incognito,
           tabs: [],
         });
@@ -292,10 +300,31 @@ describe('background tab isolation', () => {
     const result = await mod.__test__.handleTabs({ id: '2', action: 'tabs', op: 'new', url: 'https://new.example', workspace: 'site:twitter' }, 'site:twitter');
 
     expect(result.ok).toBe(true);
-    expect(create).toHaveBeenCalledWith({ windowId: 1, url: 'https://new.example', active: true });
+    expect(create).toHaveBeenCalledWith({ windowId: 1, url: 'https://new.example', active: false });
+    expect(result.data).toMatchObject({ active: false });
+    expect(await mod.__test__.getAutomationSelectedTabId('site:twitter')).toBe(
+      (result.data as { tabId?: number }).tabId,
+    );
   });
 
-  it('creates automation windows in incognito mode', async () => {
+  it('selects an automation-workspace tab without activating it', async () => {
+    const { chrome, update } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    mod.__test__.setAutomationWindowId('site:select', 1);
+    const result = await mod.__test__.handleTabs(
+      { id: '2b', action: 'tabs', op: 'select', tabId: 1, workspace: 'site:select' },
+      'site:select',
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({ selected: 1, activated: false });
+    expect(update.mock.calls.some((call) => call[1]?.active === true)).toBe(false);
+    expect(await mod.__test__.getAutomationSelectedTabId('site:select')).toBe(1);
+  });
+
+  it('creates automation windows minimized in incognito mode', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
 
@@ -305,8 +334,7 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).toHaveBeenCalledWith({
       url: 'data:text/html,<html></html>',
       focused: false,
-      width: 1280,
-      height: 900,
+      state: 'minimized',
       type: 'normal',
       incognito: true,
     });
@@ -643,6 +671,22 @@ describe('instance identity & tab pinning', () => {
     expect(update.mock.calls.some((call) => call[1]?.active === true)).toBe(false);
   });
 
+  it('ignores a legacy background:false request and still opens the human tab in the background', async () => {
+    const { chrome, create, update } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const result = await mod.__test__.handleTabs(
+      { id: 'n1b', action: 'tabs', op: 'new', url: 'https://example.com/lesson', background: false },
+      'human',
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({ background: true, active: false, focusIgnored: true });
+    expect(create.mock.calls.at(-1)?.[0]).toMatchObject({ active: false });
+    expect(update.mock.calls.some((call) => call[1]?.active === true)).toBe(false);
+  });
+
   it('mutes a new human-mode tab only when mute is requested', async () => {
     const { chrome, update } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
@@ -691,7 +735,7 @@ describe('instance identity & tab pinning', () => {
     expect(update).toHaveBeenCalledWith(expect.any(Number), { muted: true });
   });
 
-  it('refuses to screenshot a minimized window and reports the --restore hint', async () => {
+  it('refuses to screenshot a minimized window without restoring it', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
 
@@ -704,7 +748,7 @@ describe('instance identity & tab pinning', () => {
 
     expect(result.ok).toBe(false);
     expect(String(result.error)).toContain('minimized');
-    expect(String(result.error)).toContain('--restore');
+    expect(String(result.error)).toContain('never restores');
     // Must fail fast: no CDP capture was attempted.
     expect(chrome.debugger.sendCommand).not.toHaveBeenCalledWith(
       expect.objectContaining({ tabId: 31 }),
@@ -714,7 +758,7 @@ describe('instance identity & tab pinning', () => {
     expect(chrome.windows.update).not.toHaveBeenCalled();
   });
 
-  it('restores a minimized window with restoreWindow before capturing', async () => {
+  it('rejects the legacy restoreWindow flag instead of raising the window', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
 
@@ -724,16 +768,17 @@ describe('instance identity & tab pinning', () => {
       'human',
     );
 
-    expect(chrome.windows.update).toHaveBeenCalledWith(3, { state: 'normal' });
-    expect(result.ok).toBe(true);
-    expect(chrome.debugger.sendCommand).toHaveBeenCalledWith(
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain('--restore is disabled');
+    expect(chrome.windows.update).not.toHaveBeenCalled();
+    expect(chrome.debugger.sendCommand).not.toHaveBeenCalledWith(
       expect.objectContaining({ tabId: 31 }),
       'Page.captureScreenshot',
-      expect.objectContaining({ format: 'png' }),
+      expect.anything(),
     );
   });
 
-  it('still refuses minimized screenshots for automation workspaces without restore', async () => {
+  it('still refuses minimized screenshots for automation workspaces', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
 
@@ -744,9 +789,10 @@ describe('instance identity & tab pinning', () => {
       'site:min',
     );
 
-    // --restore is human-only; automation windows must not be silently raised.
+    // Automation windows are minimized by design; no tool path may raise them.
     expect(result.ok).toBe(false);
     expect(String(result.error)).toContain('minimized');
+    expect(String(result.error)).toContain('never restores');
     expect(chrome.windows.update).not.toHaveBeenCalled();
   });
 
@@ -949,7 +995,7 @@ describe('windows action', () => {
     expect(await mod.__test__.getSelectedWindowIdForTest()).toBeNull();
   });
 
-  it('focuses a window only when explicitly asked', async () => {
+  it('refuses every focus request and never raises a window', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
 
@@ -962,18 +1008,15 @@ describe('windows action', () => {
       windowId: 2,
       focusWindow: true,
     });
-    expect(used.data).toMatchObject({
-      selectedWindowId: 2,
-      focused: true,
-      window: { windowId: 2, focused: true },
-    });
-    expect(chrome.windows.update).toHaveBeenCalledWith(2, { focused: true });
+    expect(used).toMatchObject({ ok: false });
+    expect(String(used.error)).toContain('never raises');
+    expect(await mod.__test__.getSelectedWindowIdForTest()).toBeNull();
 
     const direct = await mod.__test__.handleWindows({ id: 'w7', action: 'windows', windowOp: 'focus', windowId: 1 });
-    expect(direct.data).toEqual({ windowId: 1, focused: true });
+    expect(direct).toMatchObject({ ok: false });
+    expect(String(direct.error)).toContain('never raises');
 
-    const gone = await mod.__test__.handleWindows({ id: 'w8', action: 'windows', windowOp: 'focus', windowId: 99 });
-    expect(gone).toMatchObject({ ok: false, error: 'Window 99 not found' });
+    expect(chrome.windows.update).not.toHaveBeenCalled();
   });
 
   it('reports status counts and rejects unknown ops', async () => {

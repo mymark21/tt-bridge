@@ -42,6 +42,15 @@ const START_PORT = Number(process.env.AGENT_BROWSER_BRIDGE_PORT || '19826');
 const MAX_PORT = Number(process.env.AGENT_BROWSER_BRIDGE_MAX_PORT || '19835');
 const DAEMON_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), './daemon.mjs');
 
+// The CLI refuses focus-changing flags before it even starts the daemon, so a
+// stale shell history or an old script cannot raise Chrome above the human.
+const FOCUS_DISABLED_ERROR =
+  '--focus is disabled: TT Bridge never raises or activates Chrome windows. Bring Chrome forward yourself.';
+const FOCUS_COMMAND_DISABLED_ERROR =
+  'window focus is disabled: TT Bridge never raises or activates Chrome windows. Use "window use" to retarget silently.';
+const RESTORE_DISABLED_ERROR =
+  '--restore is disabled: TT Bridge never restores or raises minimized windows. Ask the human to restore the window, then retry.';
+
 // Shared secret written by the daemon at startup. Only authenticated routes get
 // it as a Bearer header; /status and port discovery stay public and must never
 // carry the token, or any local process sniffing loopback traffic could lift it.
@@ -81,8 +90,7 @@ Usage:
   tt-bridge instance clear [--json]
   tt-bridge instance rename <new-label> [--json]
   tt-bridge window [list] [--json]
-  tt-bridge window use <index|label:winId> [--focus] [--json]
-  tt-bridge window focus <index|label:winId> [--json]
+  tt-bridge window use <index|label:winId> [--json]
   tt-bridge window status [--json]
   tt-bridge profile [list] [--json]
   tt-bridge reload [--all] [--instance <label>] [--json]
@@ -103,7 +111,7 @@ Usage:
   tt-bridge tab <index> [--human] [--workspace name] [--json]
   tt-bridge tab select <index|--tab <id>> [--human] [--workspace name] [--json]
   tt-bridge tab close <index> [--human] [--workspace name] [--json]
-  tt-bridge screenshot [path] [--human] [--full-page] [--format png|jpeg] [--quality <n>] [--viewport <WxH>] [--device <name>] [--no-reset] [--restore] [--workspace name] [--tab <id>] [--json]
+  tt-bridge screenshot [path] [--human] [--full-page] [--format png|jpeg] [--quality <n>] [--viewport <WxH>] [--device <name>] [--no-reset] [--workspace name] [--tab <id>] [--json]
   tt-bridge sessions [--json]
   tt-bridge cookies [--domain <d>] [--url <u>] [--show-values] [--json]
   tt-bridge close-window [--human] [--workspace name] [--json]
@@ -128,7 +136,6 @@ Flags:
   --human            Target the human's current tab (pinned tab wins once pinned; no separate window)
   --workspace <name> Automation session key (ignored with --human)
   --tab <id>         Target a specific tab by id (one-shot; tab pin makes it sticky)
-  --focus            With window use: also raise the OS window (note: macOS may only bounce Dock without user gesture)
   --all              With reload: reload all instances; with experience find: skip match/status filtering
   --instance <label> Target a specific instance by label (with reload or window)
   --dpr <n>          Device scale factor for emulate (default 1)
@@ -138,7 +145,6 @@ Flags:
   --viewport <WxH>   Convenience for screenshot: emulate WxH before capture
   --device <name>    Convenience for screenshot: emulate a device preset before capture
   --no-reset         With --viewport/--device screenshot, keep the emulation after capture
-  --restore          With screenshot (human workspace): restore a minimized window to normal before capture
   --mute             With tab new: mute the newly created tab (default: not muted)
   --domain <d>       With cookies: only cookies for this domain
   --url <u>          Target URL (cookies filter; experience find/miss/hit/capture/finalize/run)
@@ -174,11 +180,14 @@ Examples:
   tt-bridge screenshot mobile.png --device iphone14
   tt-bridge screenshot wide.png --viewport 1280x720
 
+Focus policy:
+  TT Bridge never raises, restores, or activates Chrome windows. Human tabs open
+  in the background, and --focus / --restore / "window focus" are rejected.
+
 Window shift:
   tt-bridge window list                         # view all windows across profiles (see IDX column)
   tt-bridge window use 0                        # retarget to window 0 without stealing focus
-  tt-bridge window use chrome-ab12:91 --focus   # switch to specific window and raise it
-  tt-bridge window focus 1                      # switch and raise window 1
+  tt-bridge window use chrome-ab12:91           # retarget to a specific window silently
   tt-bridge profile list                        # view Chrome profiles and instance connections
   tt-bridge reload --all                        # hot-reload extension in all profiles
 `);
@@ -253,6 +262,7 @@ function parseArgs(argv) {
         options.tabId = Number(argv[++i]);
         break;
       case '--focus':
+        // Parsed only so the CLI can reject it with an actionable error.
         options.focus = true;
         break;
       case '--all':
@@ -295,6 +305,7 @@ function parseArgs(argv) {
         options.mute = true;
         break;
       case '--restore':
+        // Parsed only so the CLI can reject it with an actionable error.
         options.restore = true;
         break;
       case '--show-values':
@@ -1573,6 +1584,15 @@ async function main() {
 
   const [command, ...args] = rest;
 
+  // Fail closed before any daemon/extension round-trip: no command may ask
+  // Chrome to raise, restore, or activate a window.
+  if (options.focus) {
+    throw asUsageError(new Error(FOCUS_DISABLED_ERROR));
+  }
+  if (options.restore) {
+    throw asUsageError(new Error(RESTORE_DISABLED_ERROR));
+  }
+
   // Local experience store — works even when the daemon is down.
   if (command === 'experience') {
     let code;
@@ -1717,7 +1737,7 @@ async function main() {
       await ensureResolvedPort();
       const { response, payload } = await fetchJson('/window', {
         method: 'POST',
-        body: JSON.stringify({ target, focus: options.focus === true, force: options.force === true }),
+        body: JSON.stringify({ target, force: options.force === true }),
       });
       if (!response.ok || payload.ok === false) {
         throw new Error(payload.error || 'Failed to switch window');
@@ -1727,33 +1747,13 @@ async function main() {
       } else {
         const t = payload.target;
         const profStr = t?.instance?.profileName ? ` (${t.instance.profileName})` : '';
-        console.log(`Target switched to window ${t?.windowId ?? target} on instance "${t?.instance?.label || '(unknown)'}"${profStr}${options.focus ? ' [focus requested]' : ''}`);
+        console.log(`Target switched to window ${t?.windowId ?? target} on instance "${t?.instance?.label || '(unknown)'}"${profStr}`);
       }
       return;
     }
 
     if (subcommand === 'focus') {
-      const target = args[1];
-      if (!target) {
-        throw new Error('window focus requires <index|label:windowId>');
-      }
-      await ensureDaemonRunning();
-      await ensureResolvedPort();
-      const { response, payload } = await fetchJson('/window', {
-        method: 'POST',
-        body: JSON.stringify({ target, focus: true }),
-      });
-      if (!response.ok || payload.ok === false) {
-        throw new Error(payload.error || 'Failed to focus window');
-      }
-      if (options.json) {
-        printMaybeJson(payload, options);
-      } else {
-        const t = payload.target;
-        const profStr = t?.instance?.profileName ? ` (${t.instance.profileName})` : '';
-        console.log(`Focused window ${t?.windowId ?? target} on instance "${t?.instance?.label || '(unknown)'}"${profStr}`);
-      }
-      return;
+      throw asUsageError(new Error(FOCUS_COMMAND_DISABLED_ERROR));
     }
 
     if (subcommand === 'status') {
@@ -2145,7 +2145,6 @@ async function main() {
       quality: options.quality,
       fullPage: options.fullPage,
       mobile: options.mobile || Boolean(options.device),
-      restoreWindow: options.restore || undefined,
     });
 
     // Restore desktop defaults after a one-off emulated capture unless --no-reset.

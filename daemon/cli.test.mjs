@@ -49,7 +49,7 @@ const navArg = traceArg('navigate', 'https://example.com/cb?token=SECRET&ok=1', 
 assert.ok(!navArg.includes('SECRET'), 'URL query values are stripped from the trace');
 assert.ok(navArg.includes('ok='), 'URL query parameter names survive');
 
-// ── parseArgs maps the new flags ──────────────────────────────────
+// ── parseArgs maps flags (legacy --restore is parsed so main can reject it) ──
 const { options } = parseArgs(['cookies', '--domain', 'localhost', '--show-values', '--json']);
 assert.equal(options.domain, 'localhost');
 assert.equal(options.showValues, true);
@@ -88,6 +88,28 @@ try {
   const viaSymlink = spawnSync(process.execPath, [symlinkPath, '--help'], { encoding: 'utf8' });
   assert.equal(viaSymlink.status, 0, `symlink run exits 0: ${viaSymlink.stderr}`);
   assert.match(viaSymlink.stdout, /tt-bridge/, 'symlinked run prints help (guard resolves symlinks)');
+
+  // Focus raising is refused locally, before any daemon/extension round-trip.
+  const restoreRejected = spawnSync(process.execPath, [cliPath, 'screenshot', '/tmp/a.png', '--restore'], {
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(restoreRejected.status, 2, '--restore is a usage error');
+  assert.match(restoreRejected.stderr, /--restore is disabled/);
+
+  const windowFocusRejected = spawnSync(process.execPath, [cliPath, 'window', 'focus', '0'], {
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(windowFocusRejected.status, 2, 'window focus is a usage error');
+  assert.match(windowFocusRejected.stderr, /window focus is disabled/);
+
+  const focusFlagRejected = spawnSync(process.execPath, [cliPath, 'window', 'use', '0', '--focus'], {
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(focusFlagRejected.status, 2, '--focus is a usage error');
+  assert.match(focusFlagRejected.stderr, /--focus is disabled/);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

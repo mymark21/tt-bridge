@@ -10,7 +10,7 @@
 
 export type Action = 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'sessions' | 'input' | 'focus' | 'key' | 'emulate' | 'instance' | 'windows' | 'reload';
 
-/** Sub-operation for the windows action. */
+/** Sub-operation for the windows action. 'focus' is retained only to be rejected. */
 export type WindowOp = 'list' | 'use' | 'focus' | 'status';
 
 /** One Chrome window of the extension's own profile, as seen by the daemon. */
@@ -53,7 +53,7 @@ export interface Command {
   url?: string;
   /** Sub-operation for tabs: list, new, close, select, pin, unpin, pin-status */
   op?: 'list' | 'new' | 'close' | 'select' | 'pin' | 'unpin' | 'pin-status';
-  /** Human-workspace tab new: open in background (default true) */
+  /** Human-workspace tab new: accepted for compatibility; always ignored (tabs open in background) */
   background?: boolean;
   /** New label for the instance action (rename) */
   newLabel?: string;
@@ -93,11 +93,11 @@ export interface Command {
   windowOp?: WindowOp;
   /** Target Chrome window id (windows action) */
   windowId?: number;
-  /** windows use: also bring that OS window to the front (default false) */
+  /** Legacy: windows use --focus; rejected (TT Bridge never raises windows) */
   focusWindow?: boolean;
   /** tabs new: mute the newly created tab (default false) */
   mute?: boolean;
-  /** screenshot: restore a minimized window to normal before capturing (human workspace only) */
+  /** Legacy: screenshot --restore; rejected (TT Bridge never restores windows) */
   restoreWindow?: boolean;
 }
 
