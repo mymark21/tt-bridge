@@ -39,7 +39,7 @@ function packageExtension() {
   }
   fs.rmSync(zipPath, { force: true });
 
-  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-brower-bridge-'));
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-bridge-'));
   const stagingDir = path.join(stagingRoot, versionTag);
 
   try {
